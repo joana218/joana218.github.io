@@ -2056,7 +2056,7 @@
  *   不一定是最新版。以后打开看一眼版本号，就知道要不要重新添加。
  * ★ 同步时也会带上去（payload.meta.page），各台设备须一致。
  */
-const APP_VER = 'v66.20';
+const APP_VER = 'v66.21';
 
 /* ================= 数据层 ================= */
 const KEY = 'hw_board_v1';
@@ -4294,6 +4294,78 @@ function freeDisable(){
   const cfg = getSync(); cfg.rev = 0; setSync(cfg);   // 两套后端的版本号口径不同，切回去要归零
   syncGen++; freeRender(); renderSync();
   toast('已停用免费同步，回到腾讯云');
+}
+
+/* ================= ★ v66.21：桌面图标（iOS「添加到主屏幕」）独立沙箱配置引导 =================
+ * 病根：iOS 主屏幕 app 是一个与 Safari 完全隔离的 localStorage 沙箱，
+ *   且「添加到主屏幕」会用 manifest 的 start_url 覆盖当前网址、丢掉 ?free&tok 参数
+ *   （已删 start_url 让新图标带上参数；但已经添加的老图标存的是干净网址，救不回来）。
+ * 兜底：桌面 app 打开后若发现没有同步配置，直接弹一个配置框——
+ *   让用户粘贴那条完整配置链接（?free=…&tok=…），解析后写入本机并同步。
+ *   这样老图标不用删、不用重新添加，粘一次就好；令牌只存本机。
+ * 只在 standalone（iOS 主屏幕 / PWA）且未配置时触发，不影响普通浏览器和已配置设备。 */
+function isStandalone(){
+  try{
+    if(window.navigator && navigator.standalone === true) return true;
+    if(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) return true;
+  }catch(e){}
+  return false;
+}
+function standaloneSetupGuide(){
+  try{
+    if(!isStandalone()) return;              // 普通浏览器不管
+    if(freeConfigured()) return;             // 已配好不管
+    setTimeout(()=>{
+      if(document.getElementById('standaloneCfg')) return;
+      if(freeConfigured()) return;           // 期间可能已由 URL 参数配好
+      const box = document.createElement('div');
+      box.id = 'standaloneCfg';
+      box.style.cssText='position:fixed;inset:0;z-index:99999;background:rgba(20,28,45,.58);display:flex;align-items:center;justify-content:center;padding:20px';
+      box.innerHTML =
+        '<div style="background:#fff;border-radius:18px;padding:24px 22px;max-width:440px;width:100%;box-shadow:0 12px 40px rgba(0,0,0,.28)">' +
+          '<div style="font-size:20px;font-weight:700;margin-bottom:10px">⚙️ 桌面版还没连上作业数据</div>' +
+          '<div style="font-size:14px;line-height:1.75;color:#41506b;margin-bottom:16px">' +
+            '桌面图标是独立空间，读不到 Safari 里的设置，需要连一次（以后都不用再弄）。<br>' +
+            '请在 <b>Safari</b> 里打开那条带 <b>?free=…&amp;tok=…</b> 的完整配置链接，把整条网址复制下来，粘贴到下面，点「连接」。</div>' +
+          '<input id="stCfgUrl" type="url" autocomplete="off" autocapitalize="off" spellcheck="false" ' +
+            'placeholder="粘贴 https://joana218.github.io/?free=…&tok=…" ' +
+            'style="width:100%;box-sizing:border-box;padding:12px 14px;border:1px solid #cdd6e6;border-radius:10px;font-size:14px;margin-bottom:12px">' +
+          '<div id="stCfgMsg" style="font-size:13px;color:#c0392b;min-height:18px;margin-bottom:10px"></div>' +
+          '<button type="button" onclick="standaloneCfgApply()" style="width:100%;padding:13px;border:0;border-radius:10px;background:#2b6cb0;color:#fff;font-size:16px;font-weight:600">连接并同步</button>' +
+          '<div style="font-size:12px;color:#8a97ad;margin-top:14px;line-height:1.6">令牌只保存在这台设备，不会外传。连上后全部历史数据会自动出现。</div>' +
+        '</div>';
+      document.body.appendChild(box);
+      try{ document.getElementById('stCfgUrl').focus(); }catch(e){}
+    }, 700);
+  }catch(e){}
+}
+function standaloneCfgApply(){
+  try{
+    const inp = document.getElementById('stCfgUrl');
+    const v = ((inp && inp.value) || '').trim();
+    const m = /[?&#]free=([^&]+)/.exec(v);
+    const t = /[?&#]tok=([^&]+)/.exec(v);
+    const msg = document.getElementById('stCfgMsg');
+    if(!m || !t){
+      if(msg) msg.textContent = '没找到 free / tok 参数，请确认粘贴的是完整配置网址';
+      return;
+    }
+    const c = getFree();
+    c.gist = decodeURIComponent(m[1]);
+    c.token = decodeURIComponent(t[1]);
+    c.on = true;
+    setFree(c);
+    const cfg = getSync(); cfg.rev = 0; setSync(cfg);   // 首次完整合并
+    const box = document.getElementById('standaloneCfg'); if(box) box.remove();
+    syncGen++;
+    lastPulledAt = 0;
+    toast('已连接，正在同步 ✅');
+    try{ freeRender(); renderSync(); }catch(e){}
+    syncNow(true);
+  }catch(e){
+    const msg = document.getElementById('stCfgMsg');
+    if(msg) msg.textContent = '配置失败：' + (e && e.message ? e.message : e);
+  }
 }
 function freeCopyCfg(){
   const c = getFree();
@@ -10138,6 +10210,7 @@ archivePast(); // 记录当前模式今日状态，保证历史有数据
 save(true);    // ★ v50：把启动态记为「已存基线」，首次渲染不算改动、不白推一次
 render();
 checkDangling();   // 一打开就看看：有没有任务忘了停表
+standaloneSetupGuide();  // ★ v66.21：桌面图标独立沙箱没配置时，弹配置引导（老图标不用删）
 
 /* ===== 云同步：打开 / 手动刷新页面时同步一次 =====
  * ★ v50：不再后台自动跑。
