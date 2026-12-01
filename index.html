@@ -2056,7 +2056,7 @@
  *   不一定是最新版。以后打开看一眼版本号，就知道要不要重新添加。
  * ★ 同步时也会带上去（payload.meta.page），各台设备须一致。
  */
-const APP_VER = 'v66.19';
+const APP_VER = 'v66.20';
 
 /* ================= 数据层 ================= */
 const KEY = 'hw_board_v1';
@@ -4332,14 +4332,25 @@ function freeImportLegacy(){
   const src = (location.search || '') + '&' + (location.hash || '');
   const m = /[?&#]free=([^&]+)/.exec(src);
   if(!m) return;
-  const c = getFree();
-  c.gist = decodeURIComponent(m[1]);
+  const gist = decodeURIComponent(m[1]);
   const t = /[?&#]tok=([^&]+)/.exec(src);
-  if(t) c.token = decodeURIComponent(t[1]);
+  const tok = t ? decodeURIComponent(t[1]) : '';
+  const c = getFree();
+  /* ★ v66.20：只有配置【真的变了】才重置 rev 触发全量拉取。
+     桌面图标每次打开都带同一组参数 → 不该每次都全量拉一遍。 */
+  const changed = (c.gist !== gist) || (tok && c.token !== tok);
+  c.gist = gist;
+  if(tok) c.token = tok;
   c.on = true;
   setFree(c);
-  const cfg = getSync(); cfg.rev = 0; setSync(cfg);
-  try{ history.replaceState(null, '', location.pathname); }catch(e){}
+  if(changed){ const cfg = getSync(); cfg.rev = 0; setSync(cfg); }
+  /* ★ v66.20：不再清掉地址栏的 free/tok 参数。
+     病根：iOS「添加到主屏幕」把当前完整 URL 存成桌面图标的启动地址。
+     旧逻辑配置成功后 replaceState 清掉参数 → 桌面图标拿到的是没配置的干净网址
+     → 独立沙箱里没有任何配置 → 没数据、只剩「专属同步」。
+     参数留在 URL 里，桌面 app 每次启动才能自动配好、自动同步；
+     standalone 模式没有地址栏，令牌不会显示给用户，也不额外外泄
+     （二维码/配置链接本就含令牌，只发用户自己的设备）。 */
 })();
 
 
