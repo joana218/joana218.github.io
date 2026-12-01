@@ -2056,7 +2056,7 @@
  *   不一定是最新版。以后打开看一眼版本号，就知道要不要重新添加。
  * ★ 同步时也会带上去（payload.meta.page），各台设备须一致。
  */
-const APP_VER = 'v66.18';
+const APP_VER = 'v66.19';
 
 /* ================= 数据层 ================= */
 const KEY = 'hw_board_v1';
@@ -8497,6 +8497,9 @@ function applyEdit(id){
   if(wantTpl){
     if(mt){
       // 已在固定清单里 → 就地更新
+      /* ★ v66.19：模板项 est 变了就打戳 —— 否则云端对齐逻辑(要求 estAt)永远盖不掉，
+         别的平台/以后新生成的任务一直是旧预估。这是"改了又被改回"的真正病根。 */
+      if(mt.est !== editEst) markField(mt, 'est');
       mt.name = v; mt.est = editEst; mt.subject = editSubj;
       if(!t.tid) t.tid = mt.tid;              // 脱钩过的重新挂上
     }else{
@@ -8509,9 +8512,11 @@ function applyEdit(id){
       const dup = bucket.find(x => String(x.name||'').replace(/\s+/g,' ').trim() === vNorm);
       if(dup){
         t.tid = dup.tid;
+        if(dup.est !== editEst) markField(dup, 'est');   // ★ v66.19
         dup.est = editEst; dup.subject = editSubj;
       }else{
         const nm = { tid: t.tid || uid(), type: ty, name: v, est: editEst, subject: editSubj };
+        if(editEst !== undefined && editEst !== null) markField(nm, 'est');  // ★ v66.19
         bucket.push(nm);
         t.tid = nm.tid;
       }
@@ -8977,6 +8982,28 @@ function retimeByFixedEst(t){
   t.runAt = now;
   return true;
 }
+/* ★ v66.19：改当天任务的预估时，若它是固定任务（模板里有同 tid 项），
+   把模板的 est 一起改掉并打戳。为什么必须做：
+     ① 模板项以前不打 estAt 戳 → 云端对齐逻辑(要求有戳)形同虚设 → 别的平台永远停在旧值；
+     ② 每天 ensureToday 按模板生成新任务 → 模板是旧值，第二天又变回旧预估。
+   只按 tid 精确匹配（临时任务无 tid，不碰），且带 keepToday(仅今天) 的不动。 */
+function syncTplEstFromTask(t){
+  if(!t || !t.tid || t.keepToday) return 0;
+  let n = 0;
+  ['weekday','weekend'].forEach(mk=>{
+    ['mom','school'].forEach(ty=>{
+      const arr = (state.tpl && state.tpl[mk] && state.tpl[mk][ty]) || [];
+      arr.forEach(mt=>{
+        if(mt && mt.tid === t.tid && mt.est !== t.est){
+          mt.est = t.est;
+          markField(mt, 'est');
+          n++;
+        }
+      });
+    });
+  });
+  return n;
+}
 /* 选中某个时长 */
 function applyEst(id, m){
   const t = cur().tasks.find(x=>x.id===id);
@@ -8985,6 +9012,7 @@ function applyEst(id, m){
   t.est = (m>0 ? m : null);
   t.edited = 1;          // 标记"今天这行动过手"，别被模板同步覆盖回去
   markField(t, 'est');   // ★ 盖时间戳：同步时"谁改得晚听谁的"（改小/取消也能传过去）
+  syncTplEstFromTask(t); // ★ v66.19：固定任务同步改模板+打戳，各平台/以后都跟随
   const retimed = retimeByFixedEst(t);
   save(); render();
   toast((m>0 ? ('预估设为 ' + estLabel(m)) : '已取消预估') + (retimed ? '，用时已按新预估更新' : ''));
@@ -9002,6 +9030,7 @@ function applyEstCustom(id){
     t.est = n;
     t.edited = 1;        // 标记"今天这行动过手"，别被模板同步覆盖回去
     markField(t, 'est'); // ★ 盖时间戳（同上）
+    syncTplEstFromTask(t); // ★ v66.19：固定任务同步改模板+打戳，各平台/以后都跟随
     const retimed = retimeByFixedEst(t);   // ★ v66.8：按预估记的账跟着新预估走
     save(); render();
     toast('预估设为 ' + estLabel(n) + (retimed ? '，用时已按新预估更新' : ''));
