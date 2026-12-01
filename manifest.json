@@ -1,7 +1,6 @@
 {
   "name": "Jason 作业管理台",
   "short_name": "作业台",
-  "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
