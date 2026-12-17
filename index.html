@@ -2056,7 +2056,7 @@
  *   不一定是最新版。以后打开看一眼版本号，就知道要不要重新添加。
  * ★ 同步时也会带上去（payload.meta.page），各台设备须一致。
  */
-const APP_VER = 'v66.21';
+const APP_VER = 'v66.22';
 
 /* ================= 数据层 ================= */
 const KEY = 'hw_board_v1';
@@ -2813,6 +2813,7 @@ function save(skipSync){
        2) 正在跑一次网络同步（syncBusy）
        3) 正在把云端数据合进本机（syncApplying）——否则会立刻原样推回去，形成回环
        4) 没开启同步 */
+  if(changed && !skipSync && !syncApplying) needPush = true;   // ★ v66.22：仅本机真实改动标待推；合并云端/跳过同步都不标
   if(changed && !skipSync && !syncBusy && !syncApplying && syncBound()) syncAfterChange();
 }
 /* 拉取合并后回写时，不要再触发一轮推送 */
@@ -3973,7 +3974,37 @@ function ghFetch(url, opt){
     'Authorization': 'Bearer ' + c.token,
     'X-GitHub-Api-Version': '2022-11-28',
   }, (opt && opt.headers) || {});
-  return apiFetch(url, Object.assign({}, opt, { headers }), 20000);
+  const method = String((opt && opt.method) || 'GET').toUpperCase();
+  const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const t = ctl ? setTimeout(()=> ctl.abort(), 20000) : null;
+  const o = Object.assign({ cache: 'no-store' }, opt || {}, { headers });
+  if(ctl) o.signal = ctl.signal;
+  return fetch(url, o).then(r => {
+    /* ★ v66.22：GitHub 对 Gist「写入」单独限流 100 次/小时（gist_update），
+       与 core 的 5000 次/小时分开算、两台设备共享。打满后 PATCH 返回
+       403。识别成 GIST_RATE_LIMITED 交给上层退避续传——数据仍在本机，绝不丢失。
+       判定用「响应头 resource/remaining」+「响应体 message 含 rate limit」双保险：
+       浏览器 CORS 下自定响应头可能被 access-control-expose-headers 挡住读不到，
+       所以 message 兜底必不可少。 */
+    let res='', remain=null, reset=0;
+    try{
+      res = r.headers.get('x-ratelimit-resource') || '';
+      remain = r.headers.get('x-ratelimit-remaining');
+      reset = Number(r.headers.get('x-ratelimit-reset')) || 0;
+    }catch(e){}
+    return r.json().catch(()=> ({ ok:false, error:'返回的不是 JSON' })).then(j => {
+      if(r.status === 403 && method !== 'GET'){
+        const msg = (j && (j.message || j.error)) || '';
+        if(res === 'gist_update' || remain === '0' || /rate.?limit/i.test(msg)){
+          const e = new Error('GIST_RATE_LIMITED');
+          e.code = 'GIST_RATE_LIMITED';
+          e.resetAt = reset ? reset*1000 : (Date.now() + 60*60*1000);
+          throw e;
+        }
+      }
+      return j;
+    });
+  }).finally(()=>{ if(t) clearTimeout(t); });
 }
 
 /* 压缩：现代浏览器用 CompressionStream；不支持就退回明文 JSON */
@@ -4095,7 +4126,7 @@ function ghCloudPull(silent){
     cfg.lastMsg = '免费同步：已合并另一台设备的数据';
     setSync(cfg);
     if(merged.changed){
-      save(); reloadFromState();
+      save(true); reloadFromState();   // ★ v66.22：合并的是云端数据，别标 needPush，否则每次拉取都回推一次（写限流元凶）
       if(!silent) toast('已从另一台设备同步过来 ✅');
     }
     renderSync();
@@ -4129,11 +4160,24 @@ function ghCloudPush(silent){
       cfg.lastOk = true; cfg.lastMsg = '免费同步：已上传（' + fmtStamp(at) + '）';
       cfg.spaceLost = false; window.__syncSpaceLost = false; hideSpaceWarn();
       setSync(cfg); renderSync();
+      needPush = false;   // ★ v66.22：本机改动已成功上云，清标记；后续纯拉取不再重复写
       if(!silent) toast('已同步 ✅');
       return { ok:true, rev:at };
     });
   }).catch(e => {
     if(gen !== syncGen || !freeConfigured()) throw e;
+    /* ★ v66.22：Gist 写入限流（100 次/小时）→ 优雅退避，不当成失败。
+       本机数据已存在 localStorage，安排到解除时刻自动补推一次即可，
+       绝不弹「同步失败」吓人，也不空转重试继续撞墙。 */
+    if(e && e.code === 'GIST_RATE_LIMITED'){
+      gistRateUntil = e.resetAt || (Date.now() + 3600000);
+      const cfg = getSync();
+      cfg.lastOk = true;
+      cfg.lastMsg = '⏳ 同步写入今日已达上限，数据已安全存在本机，' + fmtStamp(gistRateUntil) + ' 自动续传';
+      setSync(cfg); renderSync();
+      scheduleGistRateRetry();
+      throw e;
+    }
     const cfg = getSync();
     cfg.lastOk = false; cfg.lastMsg = '免费同步上传失败：' + (e && e.message ? e.message : e);
     setSync(cfg);
@@ -4141,6 +4185,29 @@ function ghCloudPush(silent){
     renderSync();
     throw e;
   });
+}
+
+/* ★ v66.22：到点自动续传。限流解除后把本机攒下的改动一次性推上去，
+   让「限流期间新加的作业 / 点完成的动作」最终也能同步到另一台。 */
+function scheduleGistRateRetry(){
+  if(gistRateTimer) return;
+  const wait = Math.max(1000, (gistRateUntil || Date.now()) - Date.now() + 3000);
+  gistRateTimer = setTimeout(()=>{
+    gistRateTimer = null;
+    gistRateUntil = 0;
+    if(!syncBound()) return;
+    const cfg = getSync();
+    cfg.lastMsg = '写入额度已恢复，正在自动续传…'; setSync(cfg); renderSync();
+    lastPulledAt = 0;
+    try{
+      const r = syncNow(true);
+      /* 续传没成功（限流未真正解除 / 网络抖动）→ 60 秒后再试，直到推上去为止 */
+      if(r && typeof r.then === 'function'){
+        r.then(ok=>{ if(!ok && needPush && !gistRateTimer){ gistRateUntil = Date.now()+60000; scheduleGistRateRetry(); } })
+         .catch(()=>{ if(needPush && !gistRateTimer){ gistRateUntil = Date.now()+60000; scheduleGistRateRetry(); } });
+      }
+    }catch(e){ gistRateUntil = Date.now()+60000; scheduleGistRateRetry(); }
+  }, wait);
 }
 
 /* ===== v66.1：同步空间失效的保险 =====
@@ -4474,6 +4541,16 @@ let syncBusy = false;          // 正在跑一次网络同步
 let syncPushTimer = null;      // 改动的防抖推送
 let syncAutoTimer = null;      // ★ v66.6：恢复 20 秒后台自动拉取（额度已不是瓶颈，见 startSyncLoop 注释）
 let lastPulledAt = 0;          // 上次拉取时间（用于节流：太近就不重复拉）
+/* ★ v66.22：GitHub Gist 写入限流退避状态（不落盘）。
+   gist_update 100 次/小时、两台设备共享；打满后所有推送 403。
+   记下解除时刻，期间不再空转重试，到点自动补推一次，数据绝不丢。 */
+let gistRateUntil = 0;         // 限流解除时刻（毫秒时间戳）
+let gistRateTimer = null;      // 到点续传的定时器
+/* ★ v66.22：本机是否有「云端还不知道」的改动。
+   只有它为真时才真正写云端（gist_update 100次/小时很珍贵）；
+   纯拉取、定时轮询、合并云端数据都不写 → 从根上抑制写放大。
+   初始 true：全新设备打开时把本机数据播种上云。 */
+let needPush = true;
 /* ★ 同步"代际"：每次「开启/关闭/换码」都 +1。
    在飞的请求回来时若代际变了，说明配置早已不是它出发时那一份，结果直接作废。 */
 let syncGen = 0;
@@ -6583,11 +6660,23 @@ function syncNow(force){
   if(!syncBound()) return Promise.resolve(false);
   if(syncBusy) return Promise.resolve(false);
   if(!force && Date.now() - lastPulledAt < 3000) return Promise.resolve(false);
+  /* ★ v66.22：写入限流期内不空转推（会一直 403 撞墙）；拉取照常，
+     推送交给 scheduleGistRateRetry 到点自动补。本机数据已安全落盘。 */
+  if(Date.now() < gistRateUntil){
+    if(!gistRateTimer) scheduleGistRateRetry();
+    renderSync();
+    if(force) toast('写入稍繁忙，数据已存本机，将自动续传');
+    return Promise.resolve(false);
+  }
 
   syncBusy = true; renderSync();
   lastPulledAt = Date.now();
   return cloudPull(true)
-    .then(r => (r && r.seeded) ? r : cloudPush(true))   // 首台设备 cloudPull 已推过，别重复
+    /* ★ v66.22：只有「本机有云端不知道的改动」或「用户手动强制同步」才写云端。
+       纯定时拉取、无改动的打开页面都不写 → 把 gist_update 写次数压到最低
+       （写限流 100次/小时正是本次不同步的根因）。
+       seeded（首台设备云端空）时 cloudPull 内部已推过，别重复。 */
+    .then(r => (r && r.seeded) ? r : ((needPush || force) ? cloudPush(true) : { ok:true, skipped:true }))
     .then(()=>{ syncBusy = false; renderSync(); if(force) toast('已同步 ✅'); return true; })
     .catch(()=>{ syncBusy = false; renderSync();
       if(window.__syncSpaceLost){
@@ -6609,15 +6698,23 @@ function syncAfterChange(){
      ——「点了开始，另一台设备看不到在计时」就是这个原因。
      现在改成：**定时器已经在排队就什么都不做**（让它安心倒计时到点），
      只有当前没有待发的推送时才新建一个。 */
+  /* ★ v66.22：写入限流期内不建推送定时器（避免反复撞 403）；
+     needPush 已保持为 true，到点由 scheduleGistRateRetry 一次性推上去。 */
+  if(Date.now() < gistRateUntil){
+    if(!gistRateTimer) scheduleGistRateRetry();
+    return;
+  }
   if(syncPushTimer) return;
   syncPushTimer = setTimeout(()=>{
     syncPushTimer = null;
     /* 正在推上一轮 → 稍后再推这次（不能直接 return，否则这次改动就丢了） */
     if(syncBusy){ syncAfterChange(); return; }
+    if(Date.now() < gistRateUntil){ if(!gistRateTimer) scheduleGistRateRetry(); return; }
     syncBusy = true; renderSync();
     cloudPush(true)
       .then(()=>{ syncBusy = false; renderSync(); })
-      .catch(()=>{ syncBusy = false; renderSync(); });
+      .catch(()=>{ /* needPush 保持 true：ghCloudPush 已安排限流续传 / 普通失败可手动重试 */
+        syncBusy = false; renderSync(); });
   }, 1500);
 }
 
