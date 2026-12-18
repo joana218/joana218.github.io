@@ -2056,7 +2056,7 @@
  *   不一定是最新版。以后打开看一眼版本号，就知道要不要重新添加。
  * ★ 同步时也会带上去（payload.meta.page），各台设备须一致。
  */
-const APP_VER = 'v66.26';
+const APP_VER = 'v66.28';
 
 /* ================= 数据层 ================= */
 const KEY = 'hw_board_v1';
@@ -5922,12 +5922,14 @@ function mergeCloud(payload){
     const mine = (state.data[k] && state.data[k].tasks) || [];
     let dirty = false;
 
-    /* 建立两个索引：主键（名字）与副键（tid），都指向本机任务 */
+    /* 建立索引：精细主键（名字+科目+tid）与副键（tid / id），都指向本机任务 */
     const byName = new Map();
+    const byKey  = new Map();   /* ★ v66.27：不含科目的键，供"改科目认亲"兜底 */
     const byTid  = new Map();
     const byId   = new Map();   /* ★ v63：手加作业（无 tid）靠 id 认亲 */
     mine.forEach(t => {
-      byName.set(taskKey(t), t);
+      byName.set(taskDetailKey(t), t);
+      byKey.set(taskKey(t), t);
       if(t.tid) byTid.set(t.tid + '|' + (t.date || ''), t);
       if(t.id)  byId.set(t.id + '|' + (t.date || ''), t);
     });
@@ -5936,7 +5938,7 @@ function mergeCloud(payload){
       /* ★ 云端这条自己就是"被删过的旧副本" → 直接不要 */
       if(tombBlocked(ct)) return;
 
-      let mt = byName.get(taskKey(ct));
+      let mt = byName.get(taskDetailKey(ct));
       /* ★ tid 兜底：两端模板一致时用 tid 认亲。
          ⚠ 必须同时校验名字 —— 光比 tid 太危险：万一两台设备碰巧生成了同一个
          tid（比如都从同一份"样板数据"导入的），就会把两条完全不相干的任务
@@ -5969,12 +5971,19 @@ function mergeCloud(payload){
         if(cid && (cid.date || '') === (ct.date || '') &&
            (cid.type || '') === (ct.type || '')) mt = cid;
       }
+      /* ★ v66.27：改科目/取消科目同步兜底。精细键含科目，一端改科目后认不出，
+         这里退回不含科目的 taskKey 认回同一条。但两端任一为「用户新加的独立任务」
+         （userAdded）时绝不兜底——否则"周末乐园"语文新版又被同名数学旧版吞掉。 */
+      if(!mt && !isFreshAdded(ct)){
+        const ck = byKey.get(taskKey(ct));
+        if(ck && !isFreshAdded(ck)) mt = ck;
+      }
 
       if(!mt){
         /* 本机确实没有这一条（比如是另一台设备临时加的）→ 才新增。
            （墓碑已在上面拦过：本机删过、云端更新，就不会加回来） */
         mine.push(ct);
-        byName.set(taskKey(ct), ct);
+        byName.set(taskDetailKey(ct), ct);
         if(ct.tid) byTid.set(ct.tid + '|' + (ct.date || ''), ct);
         if(ct.id)  byId.set(ct.id + '|' + (ct.date || ''), ct);
         dirty = true;
@@ -6049,7 +6058,10 @@ function mergeCloud(payload){
     const seen = new Map();
     const dedup = [];
     mine.forEach(t => {
-      const key = taskKey(t);
+      /* ★ v66.27：用精细键去重（科目+tid），避免同名不同科目的两条被并成一条。
+         真正"同一条"的两端（同 id / 同 tid）经上面认亲已字段对齐，精细键一致照旧并掉；
+         而「周末乐园」语文版 vs 数学版精细键不同 → 各自独立保留。 */
+      const key = taskDetailKey(t);
       const prev = seen.get(key);
       if(!prev){ seen.set(key, t); dedup.push(t); return; }
       /* 重复项：把信息并到先出现的那条上，丢掉多余的 */
@@ -6430,6 +6442,18 @@ function taskKey(t){
   const nm = String(t.name || '').replace(/\s+/g, ' ').trim();
   return [t.type || '', nm, t.date || ''].join('|');
 }
+/* ★ v66.27：精细去重键。taskKey 只含 类型|名字|日期，把「周末乐园」语文临时版
+   和数学固定版误认成同一条 —— 同步对账的二次去重会把新加那条吞掉（妈妈反馈
+   「加了周末乐园，一两秒就没了」的真正病根）。这里补上科目与固定标记（tid），
+   让「同名不同科目」「固定 vs 临时」各自独立，互不吞并。 */
+function taskDetailKey(t){
+  const nm = String(t.name || '').replace(/\s+/g, ' ').trim();
+  return [t.type || '', nm, t.date || '', t.subject || ''].join('|');
+}
+/* 精细键认不出时的兜底键（不含科目）——用于"改科目/取消科目"跨设备同步：
+   同一条作业被一端改了科目后，精细键不同，但要认回同一条。
+   ⚠ 新加的独立任务（userAdded）绝不能走这个兜底，否则又被同名旧任务吞掉。 */
+function isFreshAdded(t){ return !!(t && (t.userAdded || t.userAddAt)); }
 
 /* ================= 可改属性的合并规则：「谁改得晚听谁的」 =================
  * 适用字段：预估 est、科目 subject（都属于"随时可改、改完希望两台一致"的属性）。
