@@ -2056,7 +2056,7 @@
  *   不一定是最新版。以后打开看一眼版本号，就知道要不要重新添加。
  * ★ 同步时也会带上去（payload.meta.page），各台设备须一致。
  */
-const APP_VER = 'v66.23';
+const APP_VER = 'v66.24';
 
 /* ================= 数据层 ================= */
 const KEY = 'hw_board_v1';
@@ -2837,6 +2837,12 @@ function clearLastStop(){ state.lastStop = null; }
  */
 const TOMB_MAX_AGE = 120 * 864e5;        // 墓碑保留 120 天，之后自动清掉
 const TOMB_MAX_N   = 400;                // 最多留 400 条，防止无限膨胀
+/* ★ v66.24：复活宽限。用户主动加回的任务，其复活戳在【6 小时】内压住任何
+   跨设备残留的旧墓碑（哪怕对方设备时钟快、墓碑时间虚高到"未来"）。
+   6 小时足够覆盖家庭设备间的时钟差，又不会让"很早以前删的"任务无限复活：
+   超过窗口后旧墓碑重新生效。真正的"加回后再次删除"由 markTomb 把墓碑时间
+   抬到 revive+窗口之上保证能删掉（见下）。 */
+const TOMB_REVIVE_GRACE = 6 * 3600 * 1000;
 
 /* 墓碑的键：跟 taskKey 同一口径（类型 + 名字 + 日期），
    这样"同一件事"在两台设备上一定能对上，不会因为名字空格不同而错认。 */
@@ -2850,7 +2856,12 @@ function markTomb(t, at){
   if(t.type !== 'mom' && t.type !== 'school') return;   // 只给作业类记墓碑
   if(!state.tomb || typeof state.tomb !== 'object') state.tomb = {};
   const k = tombKey(t);
-  const stamp = at || Date.now();
+  let stamp = at || Date.now();
+  /* ★ v66.24：若这条任务带复活戳（用户刚加回过），把删除墓碑时间抬到
+     复活戳 + 宽限之上 —— 保证"加回之后又真的删掉"这一次删除能压住复活戳，
+     否则 6 小时宽限会让用户的删除动作失效、任务删不掉。 */
+  const revived = Number(t.revivedAt) || 0;
+  if(revived) stamp = Math.max(stamp, revived + TOMB_REVIVE_GRACE + 1000);
   /* 时间戳取较新的那个：避免"删→撤销→再删"被旧的盖回去 */
   if(!state.tomb[k] || state.tomb[k] < stamp) state.tomb[k] = stamp;
 }
@@ -2862,6 +2873,12 @@ function tombBlocked(t){
   const k = tombKey(t);
   const at = state.tomb[k];
   if(!at) return false;
+  /* ★ v66.24：复活戳优先。用户主动重新添加（applyAdd）/ 加回固定清单时打的
+     revivedAt 表示"这是明确的新决定"，比一切残留旧墓碑都新 → 一律不判死。
+     这是 v66.23 只清本机墓碑仍会秒删的真正补丁：另一台设备残留的墓碑会在
+     下次同步 absorbTomb() 时被合回来（时间戳较新者胜），没有复活戳就又被删。 */
+  const revived = Number(t && t.revivedAt) || 0;
+  if(revived && revived + TOMB_REVIVE_GRACE >= at) return false;
   const own = taskEditAt(t);
   return at >= own;
 }
@@ -2941,7 +2958,13 @@ function clearTplTomb(m, ty, nm){
    （保质期 120 天），新加的临时任务又被判成「已删的旧副本」当场清掉。
    这里把对应的墓碑删掉；同时给任务打复活戳（createdAt/editedAt 已由调用方打）。 */
 function clearTomb(t){
-  if(!t || !state.tomb || typeof state.tomb !== 'object') return;
+  if(!t) return;
+  /* ★ v66.24：打复活戳（哪怕本机墓碑为空也要打）——它会随任务同步到其它设备，
+     压住那边残留的旧墓碑（tombBlocked 里判 revivedAt >= 墓碑时间 → 不删）。
+     仿 v66.9 固定清单 clearTplTomb 的 revivedAt 做法。 */
+  const now = Date.now();
+  t.revivedAt = now;
+  if(!state.tomb || typeof state.tomb !== 'object') return;
   const k = tombKey(t);
   if(state.tomb[k]) delete state.tomb[k];
 }
@@ -5989,6 +6012,9 @@ function mergeCloud(payload){
         /* ★ 时间戳本身也要同步对齐，否则下一轮又判错 */
         if((ct.editedAt || 0) > (mt.editedAt || 0)) mt.editedAt = ct.editedAt;
         if((ct.createdAt || 0) > 0 && !mt.createdAt) mt.createdAt = ct.createdAt;
+        /* ★ v66.24：复活戳也要跟着走（谁更新听谁的），否则加回的任务同步到
+           另一台设备时，那边同名副本没有 revivedAt，仍会被残留墓碑判死。 */
+        if((ct.revivedAt || 0) > (mt.revivedAt || 0)) mt.revivedAt = ct.revivedAt;
       }
     });
 
