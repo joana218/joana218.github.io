@@ -2056,7 +2056,7 @@
  *   不一定是最新版。以后打开看一眼版本号，就知道要不要重新添加。
  * ★ 同步时也会带上去（payload.meta.page），各台设备须一致。
  */
-const APP_VER = 'v66.24';
+const APP_VER = 'v66.25';
 
 /* ================= 数据层 ================= */
 const KEY = 'hw_board_v1';
@@ -3174,14 +3174,30 @@ function ensureToday(){
    */
   const tplTids = {};
   ['mom','school'].forEach(ty=> (tpl[ty]||[]).forEach(mt=>{ tplTids[mt.tid] = 1; }));
+  /* ★ v66.25：tid 也可能属于【另一套】清单。用户在工作日界面选"以后每天都有 +
+     周末清单"加的任务，tid 写进了周末模板，但 todayInst 取的是当前桶（工作日），
+     按 t.tid 只在当前模式模板里找 → 对不上 → 被旧逻辑 3187 行当"被删的固定任务"
+     当场丢弃，表现为"刚加完一秒就没了"（模板里有、界面上没有，2026-12-18 实测复现）。
+     这里建立【两套清单合并】的 tid 全集：只要 tid 在任一套清单里存在，就说明它是
+     用户主动加的固定任务，绝不能丢。 */
+  const allTplTids = {};
+  ['weekday','weekend'].forEach(mk=>{
+    ['mom','school'].forEach(ty=>{
+      (((state.tpl && state.tpl[mk] && state.tpl[mk][ty]) || [])).forEach(mt=>{
+        if(mt && mt.tid) allTplTids[mt.tid] = 1;
+      });
+    });
+  });
   todayInst.forEach(t=>{
     if(usedIds[t.id]) return;              // 已被模板项复用
-    if(t.tid && tplTids[t.tid]) return;    // 模板项已处理
+    if(t.tid && tplTids[t.tid]) return;    // 模板项已处理（当前模式）
     if(!t.tid){ out.push(t); return; }     // 手打的临时任务（没 tid）→ 保留
     /* ★ 用户在编辑里主动"取消每天有"的 → 今天这条要留着
        （他刚说了今天还要用，不能一保存就消失） */
     if(t.keepToday){ out.push(t); return; }
-    /* 有 tid 但模板里没了 = 被删的固定任务 */
+    /* ★ v66.25：tid 属于另一套清单的固定任务 → 保留，不再误删 */
+    if(t.tid && allTplTids[t.tid]){ out.push(t); return; }
+    /* 有 tid 但两套模板里都没有 = 真的被删的固定任务 */
     const touched = touchedTask(t);
     if(touched){ delete t.tid; out.push(t); }   // 做过的 → 脱钩后保留
     // 没做过的空白行 → 丢弃（不 push）
@@ -9818,7 +9834,20 @@ function healCrossBucket(){
         return;
       }
       // —— 串桶：tid 归属桶 ≠ 日期实际桶 ——
-      if(t.date === d){ changed++; return; }       // 今天的幻影，删（交给模板重建）
+      /* ★ v66.25：修复"刚加完就没了"。用户在工作日界面选"以后每天都有+周末清单"
+         加语文周末乐园：tid 明确属于 weekend 模板、任务落在今天(工作日)。
+         旧逻辑把这种"今天的串桶任务"一律当幻影删掉(交给模板重建)，但模板在另一套
+         清单里，当前桶重建不出来 → 任务凭空消失，模板里却有、界面上永远没有。
+         判定：今天的串桶任务，只要 tid 真实存在于某套清单(tidBucket 已确认)，就是
+         用户主动加的合法固定任务，必须保留。真正该清理的是"tid 已不在任何清单"
+         的历史残影——那种在前面 9829 行 `!tidBucket[tid]` 分支已经处理，不在这里。 */
+      if(t.date === d){
+        /* ★ v66.25：只保护"用户主动加回"的串桶任务（带 revivedAt 复活戳）——
+           这类任务 tid 真实存在于另一套清单，是明确的新决定，不能当幻影删。
+           没有复活戳的历史串桶残影照旧清理（t_v66/t34 的收敛测试依赖此行为）。 */
+        if((Number(t.revivedAt) || 0) > 0 && accept(t)){ kept.push(t); return; }
+        changed++; return;
+      }
       // 历史日期：尝试把 tid 改正为「正确桶」里同 (type,name) 的模板项
       const arr = nameToTid[em][(t.type || '') + '|' + norm(t.name)] || [];
       const ntid = arr[0];
