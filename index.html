@@ -2056,7 +2056,7 @@
  *   不一定是最新版。以后打开看一眼版本号，就知道要不要重新添加。
  * ★ 同步时也会带上去（payload.meta.page），各台设备须一致。
  */
-const APP_VER = 'v66.22';
+const APP_VER = 'v66.23';
 
 /* ================= 数据层 ================= */
 const KEY = 'hw_board_v1';
@@ -2934,6 +2934,16 @@ function clearTplTomb(m, ty, nm){
     const k = tplKeyOf(m, ty, nm);
     if(state.tplTomb[k]) delete state.tplTomb[k];   // 调用处随后都会 save() 落盘+同步
   }
+}
+
+/* ★ v66.23：用户主动重新添加某条作业 → 撤销它的旧墓碑。
+   起因：妈妈「刚加完语文周末乐园，一秒就没了」。之前删过同名任务留下墓碑
+   （保质期 120 天），新加的临时任务又被判成「已删的旧副本」当场清掉。
+   这里把对应的墓碑删掉；同时给任务打复活戳（createdAt/editedAt 已由调用方打）。 */
+function clearTomb(t){
+  if(!t || !state.tomb || typeof state.tomb !== 'object') return;
+  const k = tombKey(t);
+  if(state.tomb[k]) delete state.tomb[k];
 }
 
 function uid(){ return Math.random().toString(36).slice(2,9); }
@@ -9095,8 +9105,15 @@ function applyAdd(){
     id:uid(), type, name:v, done:false, seconds:0, date,
     est: addPickEst || null,
     subject: addPickSubj || null,
-    startAt:null, paused:false
+    startAt:null, paused:false,
+    /* ★ v66.23：新加任务必须打时间戳。否则 taskEditAt()=0，任何残留旧墓碑
+       （删过同名、120 天保质期内）都会 tombAt>=0 当场判死这条新任务，
+       表现为「刚加完一秒就消失」（save 的 1.5 秒防抖 → sweepByTomb 删掉）。 */
+    createdAt: Date.now(), editedAt: Date.now()
   };
+  /* ★ v66.23：用户主动重新添加 = 明确的新决定，让这条任务的旧墓碑彻底让路。
+     仿 v66.9 固定清单 clearTplTomb 的做法，避免旧的「删除」记录把新任务压死。 */
+  clearTomb(inst);
   if(save2tpl){
     const mt = { tid: uid(), type, name:v, est: addPickEst||null, subject: addPickSubj||null };
     inst.tid = mt.tid;
