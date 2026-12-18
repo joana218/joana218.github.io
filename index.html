@@ -2056,7 +2056,7 @@
  *   不一定是最新版。以后打开看一眼版本号，就知道要不要重新添加。
  * ★ 同步时也会带上去（payload.meta.page），各台设备须一致。
  */
-const APP_VER = 'v66.25';
+const APP_VER = 'v66.26';
 
 /* ================= 数据层 ================= */
 const KEY = 'hw_board_v1';
@@ -2862,6 +2862,9 @@ function markTomb(t, at){
      否则 6 小时宽限会让用户的删除动作失效、任务删不掉。 */
   const revived = Number(t.revivedAt) || 0;
   if(revived) stamp = Math.max(stamp, revived + TOMB_REVIVE_GRACE + 1000);
+  /* ★ v66.26：用户亲手加的任务同理，墓碑要抬过 userAddAt 宽限才删得掉 */
+  const uat = Number(t.userAddAt) || 0;
+  if(t.userAdded && uat) stamp = Math.max(stamp, uat + TOMB_REVIVE_GRACE + 1000);
   /* 时间戳取较新的那个：避免"删→撤销→再删"被旧的盖回去 */
   if(!state.tomb[k] || state.tomb[k] < stamp) state.tomb[k] = stamp;
 }
@@ -2869,6 +2872,9 @@ function markTomb(t, at){
    规则：墓碑时间 >= 这条任务自己的改动时间 → 判定已删。
    （用 `>=` 而不是 `>`，是为了让"同一秒内删掉"也能被认出来） */
 function tombBlocked(t){
+  /* ★ v66.26：用户亲手加的任务（userAdded）免于"更早的"墓碑判死——
+     防"刚加完就被残留墓碑秒删"。但用户之后真的点删除，markTomb 会把墓碑
+     时间抬到 userAddedAt 之上，此时墓碑照样生效、删得掉。 */
   if(!state.tomb) return false;
   const k = tombKey(t);
   const at = state.tomb[k];
@@ -2879,6 +2885,10 @@ function tombBlocked(t){
      下次同步 absorbTomb() 时被合回来（时间戳较新者胜），没有复活戳就又被删。 */
   const revived = Number(t && t.revivedAt) || 0;
   if(revived && revived + TOMB_REVIVE_GRACE >= at) return false;
+  /* ★ v66.26：用户亲手加的任务（userAdded），其 userAddAt 同样当复活戳用——
+     防"刚加完就被残留/未来墓碑秒删"。删除时 markTomb 会把墓碑抬到它之上。 */
+  const uat = Number(t && t.userAddAt) || 0;
+  if(t && t.userAdded && uat && uat + TOMB_REVIVE_GRACE >= at) return false;
   const own = taskEditAt(t);
   return at >= own;
 }
@@ -9151,7 +9161,11 @@ function applyAdd(){
     /* ★ v66.23：新加任务必须打时间戳。否则 taskEditAt()=0，任何残留旧墓碑
        （删过同名、120 天保质期内）都会 tombAt>=0 当场判死这条新任务，
        表现为「刚加完一秒就消失」（save 的 1.5 秒防抖 → sweepByTomb 删掉）。 */
-    createdAt: Date.now(), editedAt: Date.now()
+    createdAt: Date.now(), editedAt: Date.now(),
+    /* ★ v66.26：用户亲手通过＋按钮加的任务打「免删标记 + 时间戳」。所有自动清理
+       （墓碑判死 / 跨桶自愈 / 模板重建）都必须放过它——这是防"刚加就没"的
+       最后一道保险。真正点删除按钮时 markTomb 会把墓碑时间抬到它之上，删除仍有效。 */
+    userAdded: 1, userAddAt: Date.now()
   };
   /* ★ v66.23：用户主动重新添加 = 明确的新决定，让这条任务的旧墓碑彻底让路。
      仿 v66.9 固定清单 clearTplTomb 的做法，避免旧的「删除」记录把新任务压死。 */
@@ -9842,10 +9856,10 @@ function healCrossBucket(){
          用户主动加的合法固定任务，必须保留。真正该清理的是"tid 已不在任何清单"
          的历史残影——那种在前面 9829 行 `!tidBucket[tid]` 分支已经处理，不在这里。 */
       if(t.date === d){
-        /* ★ v66.25：只保护"用户主动加回"的串桶任务（带 revivedAt 复活戳）——
-           这类任务 tid 真实存在于另一套清单，是明确的新决定，不能当幻影删。
-           没有复活戳的历史串桶残影照旧清理（t_v66/t34 的收敛测试依赖此行为）。 */
-        if((Number(t.revivedAt) || 0) > 0 && accept(t)){ kept.push(t); return; }
+        /* ★ v66.25/26：只保护"用户主动加回"的串桶任务（带 revivedAt 复活戳，
+           或用户亲手＋加的 userAdded 标记）——这类是明确的新决定，不能当幻影删。
+           没有标记的历史串桶残影照旧清理（t_v66/t34 的收敛测试依赖此行为）。 */
+        if(((Number(t.revivedAt) || 0) > 0 || t.userAdded) && accept(t)){ kept.push(t); return; }
         changed++; return;
       }
       // 历史日期：尝试把 tid 改正为「正确桶」里同 (type,name) 的模板项
